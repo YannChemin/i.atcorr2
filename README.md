@@ -32,18 +32,21 @@ make MODULE_TOPDIR=$HOME/dev/grass install
 ## Example
 
 ```sh
-g.region raster=s2_b04_rad
 i.atcorr2 input=s2_b04_rad output=s2_b04_boa wavelength=0.665 \
     sza=28.5 vza=4.0 raa=95.0 doy=180 \
     aod=0.05,0.15,0.30 h2o=1.0,2.5 aod_val=0.12 h2o_val=1.8
 ```
 
-Set the region to the input raster first. Read the limitations in the manual
-before using elevation, per-pixel maps or a 6S conditions file.
+## Tests
+
+```sh
+PATH=$(ls -d ~/dev/grass/bin.*):$PATH
+PYTHONPATH=$(grass --config python_path) python3 -m pytest tests
+```
 
 ## Python version
 
 `i.atcorr2.py`, `sensors.py` and `sensors_csv/` are the earlier Python version,
 with `sensor=`, `band=` and `visibility=`. It needs Python bindings that
 libsixsv no longer ships, so it is not built or installed. The tests in
-`testsuite/` were written for it.
+`testsuite/` were written for it; those in `tests/` are for the C module.

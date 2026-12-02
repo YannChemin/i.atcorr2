@@ -39,9 +39,11 @@ angles in degrees.</li>
 <li><strong>altitude</strong>: sensor altitude in km (default 1000, a
 satellite; 0 is ground level).</li>
 <li><strong>atmosphere</strong>: none, tropical, midsum, midwin,
-subarctsum, suarctwint or us62 (default).</li>
-<li><strong>aerosol</strong>: none, continental (default), maritime,
-urban or desert.</li>
+subarctsum, suarctwint or us62. The default is the model of
+<strong>parameters</strong>, else us62.</li>
+<li><strong>aerosol</strong>: none, continental, maritime, urban or
+desert. The default is the model of <strong>parameters</strong>, else
+continental.</li>
 <li><strong>aod</strong>, <strong>h2o</strong>: LUT grid values,
 separated by commas (AOD at 550 nm; water vapour in g/cm²). Up to 64
 each.</li>
@@ -50,50 +52,54 @@ for the correction. Without <strong>aod_val</strong> the AOD of
 <strong>parameters</strong> is used, or the middle grid value; without
 <strong>h2o_val</strong>, the middle grid value.</li>
 <li><strong>aod_map</strong>, <strong>h2o_map</strong>: rasters with a
-value per pixel.</li>
+value per pixel. The other quantity keeps its scene value when only one
+map is given.</li>
 <li><strong>ozone</strong>: in Dobson units (default 300; 0 uses the
 standard atmosphere).</li>
-<li><strong>surface_pressure</strong>: in hPa (default 0, which uses the
-standard atmosphere).</li>
+<li><strong>surface_pressure</strong>: in hPa (default 0: from the
+elevation, else the standard atmosphere).</li>
+<li><strong>elevation</strong>: ground elevation map in metres, of which
+the mean is used.</li>
+<li><strong>target_elevation</strong>: mean ground elevation in km.</li>
 <li><strong>parameters</strong>: 6S conditions file in the format of
 <em>i.atcorr</em>. The solar zenith angle is approximated from its date,
 time and latitude, and its visibility or AOD line gives the AOD (3.912 /
-visibility in km).</li>
+visibility in km). Its atmosphere and aerosol codes are used when
+<strong>atmosphere</strong> and <strong>aerosol</strong> are not
+given.</li>
 <li><strong>lut</strong>: binary LUT file, read when it exists and
 written otherwise.</li>
 </ul>
 <p>Flags: <strong>-P</strong> computes the LUT with polarization,
 <strong>-R</strong> loads the whole scene into memory, and
-<strong>-i</strong> writes rounded integers.</p>
+<strong>-i</strong> writes the reflectance times 10000 as integers.</p>
 <h2>NOTES</h2>
 <p>The module links the system library <em>libsixsv</em> (Debian
 packages <em>libsixsv1</em> and <em>libsixsv-dev</em>, built from the <a
 href="https://github.com/YannChemin/libsixsv">libsixsv</a>
 repository).</p>
-<p>The LUT holds one wavelength, so a file can be reused only for the
-same band. With a file made for another wavelength the module only
-warns, and the result is wrong. Reading an existing file needs
-<strong>--overwrite</strong>; the file is not rewritten.</p>
-<p>Set the computational region to the input raster first
-(<code>g.region raster=...</code>). With another region the output is
-not valid and the module can crash.</p>
-<p>Current limitations:</p>
-<ul>
-<li><strong>elevation</strong> and <strong>target_elevation</strong> are
-accepted but have no effect.</li>
-<li>With <strong>aod_map</strong> alone the water vapour is taken as 0,
-and with <strong>h2o_map</strong> alone the AOD is taken as 0:
-<strong>aod_val</strong> and <strong>h2o_val</strong> are ignored. Give
-both maps.</li>
-<li>The atmosphere and aerosol codes of <strong>parameters</strong> are
-not used, because <strong>atmosphere</strong> and
-<strong>aerosol</strong> always have a value.</li>
-<li><strong>-i</strong> rounds reflectance (0 to 1) to 0 or 1.</li>
-</ul>
+<p>A LUT file can be reused for the same band, and one written by
+<em>i.hyper.atcorr</em> for a set of wavelengths can be used for each of
+them. The module stops when <strong>wavelength</strong> differs from the
+nearest one in the file by more than 0.005 µm. An existing file is read
+and never overwritten. The file does not hold the geometry or the
+atmosphere: use it only with the settings it was made with.</p>
+<p>The computational region is not used: the output has the region of
+the input map.</p>
+<p>The elevation sets the surface pressure with the standard atmosphere
+(ISA): the mean of <strong>elevation</strong>, else
+<strong>target_elevation</strong>. It does not change the result for
+each pixel, and <strong>surface_pressure</strong> overrides it.</p>
+<p>A pixel that is null in <strong>aod_map</strong> or
+<strong>h2o_map</strong> is null in the output.</p>
+<p>The conditions file of <em>i.atcorr</em> can use atmosphere codes 0
+to 6 and aerosol codes 0 to 4. Other codes stop the module unless
+<strong>atmosphere</strong> or <strong>aerosol</strong> is given. The
+engine computes <em>desert</em> as <em>continental</em> and, for the gas
+profile, <em>none</em> as <em>us62</em>.</p>
 <h2>EXAMPLES</h2>
 <p>Correct a Sentinel-2 red band:</p>
-<pre class="sh"><code>g.region raster=s2_b04_rad
-i.atcorr2 input=s2_b04_rad output=s2_b04_boa wavelength=0.665 \
+<pre class="sh"><code>i.atcorr2 input=s2_b04_rad output=s2_b04_boa wavelength=0.665 \
     sza=28.5 vza=4.0 raa=95.0 doy=180 \
     aod=0.05,0.15,0.30 h2o=1.0,2.5 aod_val=0.12 h2o_val=1.8</code></pre>
 <p>Use AOD and water vapour maps:</p>
@@ -102,8 +108,7 @@ i.atcorr2 input=s2_b04_rad output=s2_b04_boa wavelength=0.665 \
     aod=0.0,0.1,0.2,0.4,0.8 h2o=0.5,1.5,3.0,5.0</code></pre>
 <p>Keep the LUT of a band in a file and use it again:</p>
 <pre class="sh"><code>i.atcorr2 input=red_a output=red_a_boa wavelength=0.665 sza=30 doy=180 lut=red.lut
-i.atcorr2 input=red_b output=red_b_boa wavelength=0.665 sza=30 doy=180 \
-    lut=red.lut --overwrite</code></pre>
+i.atcorr2 input=red_b output=red_b_boa wavelength=0.665 sza=30 doy=180 lut=red.lut</code></pre>
 <p>Use a 6S conditions file:</p>
 <pre class="sh"><code>i.atcorr2 input=etm4_rad output=etm4_boa parameters=etm4.txt \
     wavelength=0.776 doy=150</code></pre>

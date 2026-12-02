@@ -38,9 +38,9 @@ def test_region_does_not_matter(tools):
     correct(tools, "part", **VALUES)
     tools.g_region(raster="part")
     assert tools.g_region(flags="p", format="json")["rows"] == 20
-    assert float(
-        tools.r_univar(map="part", format="json")["mean"]
-    ) == pytest.approx(expected)
+    assert float(tools.r_univar(map="part", format="json")["mean"]) == pytest.approx(
+        expected
+    )
 
 
 @pytest.mark.parametrize(
@@ -75,7 +75,9 @@ def test_elevation(tools):
 def test_parameters_models(tools, tmp_path):
     """The models of a 6S file are used, options override them."""
     tropical = write_params(tmp_path / "tropical.txt", 1, 3)
-    expected = correct(tools, "option", atmosphere="tropical", aerosol="urban", **VALUES)
+    expected = correct(
+        tools, "option", atmosphere="tropical", aerosol="urban", **VALUES
+    )
     default = correct(tools, "default", **VALUES)
     assert expected != pytest.approx(default, rel=1e-4)
     assert correct(tools, "file", parameters=tropical, **VALUES) == pytest.approx(
