@@ -38,6 +38,7 @@
 
 /* system libsixsv public API */
 #include <sixsv/atcorr.h>
+#include <sixsv/retrieve.h>
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -49,6 +50,12 @@ static inline int omp_get_max_threads(void) { return 1; }
 
 #define LUT_MAGIC    0x4C555400u
 #define LUT_VERSION  1u
+
+/* Largest difference between wavelength= and the LUT wavelength (um) */
+#define LUT_WL_TOL   0.005f
+
+/* Scale of the integer output (-i flag) */
+#define INT_SCALE    10000.0f
 
 /* Target working-set per chunk in bytes (256 MB) */
 #define CHUNK_BYTES  (256u * 1024u * 1024u)
@@ -130,6 +137,32 @@ static int aerosol_str_to_int(const char *s)
     if (!strcmp(s, "urban"))         return AEROSOL_URBAN;        /* 3 */
     if (!strcmp(s, "desert"))        return AEROSOL_DESERT;       /* 5 */
     return AEROSOL_CONTINENTAL;
+}
+
+/**
+ * \brief Atmosphere name of a 6S conditions-file code (i.atcorr numbering).
+ *
+ * \param[in]  code  6S atmosphere code.
+ * \return Name as accepted by \c atmosphere=, or NULL when not supported.
+ */
+static const char *atmo_from_6s(int code)
+{
+    static const char *names[] = {"none", "tropical", "midsum", "midwin",
+                                  "subarctsum", "suarctwint", "us62"};
+    return (code >= 0 && code <= 6) ? names[code] : NULL;
+}
+
+/**
+ * \brief Aerosol name of a 6S conditions-file code (i.atcorr numbering).
+ *
+ * \param[in]  code  6S aerosol code.
+ * \return Name as accepted by \c aerosol=, or NULL when not supported.
+ */
+static const char *aerosol_from_6s(int code)
+{
+    static const char *names[] = {"none", "continental", "maritime", "urban",
+                                  "desert"};
+    return (code >= 0 && code <= 4) ? names[code] : NULL;
 }
 
 /**
@@ -231,14 +264,15 @@ static void save_lut(const char *path,
  * \param[out] n_aod_out  Number of AOD grid points.
  * \param[out] h2o_out    Pointer to allocated H₂O grid array.
  * \param[out] n_h2o_out  Number of H₂O grid points.
- * \param[out] wl_out     Wavelength stored in the file (µm).
+ * \param[in]  wl         Wavelength wanted (µm).
+ * \param[out] wl_out     Nearest wavelength in the file (µm).
  * \param[out] la         Filled with pointers to the loaded correction arrays.
  * \return 0 on success, -1 if the file cannot be opened or is not a valid LUT.
  */
 static int load_lut(const char *path,
                     float **aod_out, int *n_aod_out,
                     float **h2o_out, int *n_h2o_out,
-                    float  *wl_out,
+                    float wl, float *wl_out,
                     LutArrays *la)
 {
     FILE *fp = fopen(path, "rb");
@@ -249,7 +283,7 @@ static int load_lut(const char *path,
 
     uint32_t magic, ver;
     if (fread(&magic, 4, 1, fp) != 1 || fread(&ver, 4, 1, fp) != 1 ||
-        magic != LUT_MAGIC) {
+        magic != LUT_MAGIC || ver != LUT_VERSION) {
         G_warning(_("Not a valid LUT file: %s"), path);
         fclose(fp);
         return -1;
@@ -262,33 +296,39 @@ static int load_lut(const char *path,
         fclose(fp); return -1;
     }
 
+    if (na < 1 || nh < 1 || nw < 1 || na > 4096 || nh > 4096 || nw > 65536) {
+        fclose(fp); return -1;
+    }
+
     float *aod = G_malloc((size_t)na * sizeof(float));
     float *h2o = G_malloc((size_t)nh * sizeof(float));
-    float  wl;
+    float *wls = G_malloc((size_t)nw * sizeof(float));
 
-    if (fread(aod, sizeof(float), (size_t)na, fp) != (size_t)na ||
-        fread(h2o, sizeof(float), (size_t)nh, fp) != (size_t)nh ||
-        fread(&wl, sizeof(float), 1, fp) != 1) {
-        G_free(aod); G_free(h2o); fclose(fp); return -1;
+    /* All four arrays are [aod][h2o][wl]: keep the nearest wavelength only */
+    size_t n   = (size_t)na * nh;
+    size_t all = n * nw;
+    float *buf = G_malloc(all * sizeof(float));
+    float *arr[4];
+    int    ok  = fread(aod, sizeof(float), (size_t)na, fp) == (size_t)na &&
+                 fread(h2o, sizeof(float), (size_t)nh, fp) == (size_t)nh &&
+                 fread(wls, sizeof(float), (size_t)nw, fp) == (size_t)nw;
+    int    iw  = 0;
+
+    for (int w = 1; ok && w < nw; w++)
+        if (fabsf(wls[w] - wl) < fabsf(wls[iw] - wl)) iw = w;
+
+    for (int k = 0; k < 4; k++) {
+        arr[k] = G_malloc(n * sizeof(float));
+        ok = ok && fread(buf, sizeof(float), all, fp) == all;
+        for (size_t c = 0; ok && c < n; c++)
+            arr[k][c] = buf[c * nw + iw];
     }
-
-    /* skip extra wavelength entries if present */
-    for (int w = 1; w < nw; w++) {
-        float tmp; fread(&tmp, sizeof(float), 1, fp);
-    }
-
-    int n   = na * nh * nw;
-    float *Ra  = G_malloc((size_t)n * sizeof(float));
-    float *Td  = G_malloc((size_t)n * sizeof(float));
-    float *Tu  = G_malloc((size_t)n * sizeof(float));
-    float *sa  = G_malloc((size_t)n * sizeof(float));
-
-    if (fread(Ra, sizeof(float), (size_t)n, fp) != (size_t)n ||
-        fread(Td, sizeof(float), (size_t)n, fp) != (size_t)n ||
-        fread(Tu, sizeof(float), (size_t)n, fp) != (size_t)n ||
-        fread(sa, sizeof(float), (size_t)n, fp) != (size_t)n) {
+    *wl_out = ok ? wls[iw] : 0.0f;
+    G_free(buf);
+    G_free(wls);
+    if (!ok) {
         G_free(aod); G_free(h2o);
-        G_free(Ra); G_free(Td); G_free(Tu); G_free(sa);
+        for (int k = 0; k < 4; k++) G_free(arr[k]);
         fclose(fp); return -1;
     }
 
@@ -296,16 +336,15 @@ static int load_lut(const char *path,
 
     *aod_out   = aod;  *n_aod_out = (int)na;
     *h2o_out   = h2o;  *n_h2o_out = (int)nh;
-    *wl_out    = wl;
 
-    la->R_atm  = Ra;  la->T_down = Td;
-    la->T_up   = Tu;  la->s_alb  = sa;
+    la->R_atm  = arr[0];  la->T_down = arr[1];
+    la->T_up   = arr[2];  la->s_alb  = arr[3];
     la->T_down_dir = NULL;
     la->R_atmQ = NULL;
     la->R_atmU = NULL;
 
     G_verbose_message(_("LUT loaded from %s  (AOD n=%d, H2O n=%d, WL=%.4f µm)"),
-                      path, na, nh, wl);
+                      path, na, nh, *wl_out);
     return 0;
 }
 
@@ -550,7 +589,7 @@ int main(int argc, char *argv[])
     opt_target_elev->required    = NO;
     opt_target_elev->answer      = "0.0";
     opt_target_elev->label       = _("Mean target elevation above sea level (km)");
-    opt_target_elev->description = _("Scene-average ground elevation; overridden by elevation= map");
+    opt_target_elev->description = _("Sets the surface pressure; overridden by elevation= and surface_pressure=");
     opt_target_elev->guisection  = _("Geometry");
 
     opt_doy = G_define_option();
@@ -565,18 +604,18 @@ int main(int argc, char *argv[])
     opt_atmo->key         = "atmosphere";
     opt_atmo->type        = TYPE_STRING;
     opt_atmo->required    = NO;
-    opt_atmo->answer      = "us62";
     opt_atmo->options     = "none,tropical,midsum,midwin,subarctsum,suarctwint,us62";
     opt_atmo->label       = _("Atmospheric model");
+    opt_atmo->description = _("Default: the model in parameters=, else us62");
     opt_atmo->guisection  = _("Atmosphere");
 
     opt_aerosol = G_define_option();
     opt_aerosol->key         = "aerosol";
     opt_aerosol->type        = TYPE_STRING;
     opt_aerosol->required    = NO;
-    opt_aerosol->answer      = "continental";
     opt_aerosol->options     = "none,continental,maritime,urban,desert";
     opt_aerosol->label       = _("Aerosol model");
+    opt_aerosol->description = _("Default: the model in parameters=, else continental");
     opt_aerosol->guisection  = _("Atmosphere");
 
     opt_aod = G_define_option();
@@ -599,7 +638,7 @@ int main(int argc, char *argv[])
     opt_aod_val->key         = "aod_val";
     opt_aod_val->type        = TYPE_DOUBLE;
     opt_aod_val->required    = NO;
-    opt_aod_val->label       = _("AOD value for correction (overrides aod_map=)");
+    opt_aod_val->label       = _("AOD value for correction, used without aod_map=");
     opt_aod_val->description = _("Single AOD at 550 nm; if omitted, mid-LUT value is used");
     opt_aod_val->guisection  = _("Atmosphere");
 
@@ -607,7 +646,7 @@ int main(int argc, char *argv[])
     opt_h2o_val->key         = "h2o_val";
     opt_h2o_val->type        = TYPE_DOUBLE;
     opt_h2o_val->required    = NO;
-    opt_h2o_val->label       = _("H₂O column value for correction, g/cm² (overrides h2o_map=)");
+    opt_h2o_val->label       = _("H₂O column value for correction, g/cm², used without h2o_map=");
     opt_h2o_val->guisection  = _("Atmosphere");
 
     opt_ozone = G_define_option();
@@ -629,8 +668,8 @@ int main(int argc, char *argv[])
     opt_elevation = G_define_standard_option(G_OPT_R_ELEV);
     opt_elevation->key         = "elevation";
     opt_elevation->required    = NO;
-    opt_elevation->label       = _("Input elevation raster map (km above sea level)");
-    opt_elevation->description = _("Per-pixel target elevation; overrides target_elevation=");
+    opt_elevation->label       = _("Input elevation raster map (m above sea level)");
+    opt_elevation->description = _("Its mean over the input map is used; overrides target_elevation=");
     opt_elevation->guisection  = _("Input");
 
     opt_aod_map = G_define_standard_option(G_OPT_R_INPUT);
@@ -654,16 +693,19 @@ int main(int argc, char *argv[])
     opt_params->description = _("Extracts SZA and geometry; explicit options override file values");
     opt_params->guisection  = _("Input");
 
-    opt_lut = G_define_standard_option(G_OPT_F_OUTPUT);
+    /* Not G_OPT_F_OUTPUT: an existing file is read, not overwritten */
+    opt_lut = G_define_option();
     opt_lut->key         = "lut";
+    opt_lut->type        = TYPE_STRING;
+    opt_lut->key_desc    = "name";
     opt_lut->required    = NO;
-    opt_lut->label       = _("Binary LUT output/input file");
+    opt_lut->label       = _("Binary LUT file");
     opt_lut->description = _("If the file exists it is loaded; otherwise computed and saved");
     opt_lut->guisection  = _("Output");
 
     flag_int = G_define_flag();
     flag_int->key         = 'i';
-    flag_int->description = _("Output raster map as integer");
+    flag_int->description = _("Output reflectance multiplied by 10000 as integer");
     flag_int->guisection  = _("Output");
 
     flag_polar = G_define_flag();
@@ -714,8 +756,7 @@ int main(int argc, char *argv[])
     float vza         = (float)atof(opt_vza->answer);
     float raa         = (float)atof(opt_raa->answer);
     float altitude_km = (float)atof(opt_altitude->answer);
-    /* target_elevation: parsed for future per-pixel elevation support */
-    (void)opt_target_elev->answer;
+    float target_elev_m = 1000.0f * (float)atof(opt_target_elev->answer);
     float ozone_du    = (float)atof(opt_ozone->answer);
     float surf_press  = (float)atof(opt_pressure->answer);
 
@@ -723,11 +764,25 @@ int main(int argc, char *argv[])
     int doy = 0;
     if (opt_doy->answer) doy = atoi(opt_doy->answer);
 
-    /* Atmosphere / aerosol models */
-    int atmo_model    = (file_atmo  >= 0 && !opt_atmo->answer)    ? file_atmo
-                        : atmo_str_to_int(opt_atmo->answer);
-    int aerosol_model = (file_aero  >= 0 && !opt_aerosol->answer) ? file_aero
-                        : aerosol_str_to_int(opt_aerosol->answer);
+    /* Atmosphere / aerosol models: option, else 6S file, else default */
+    const char *atmo_name    = opt_atmo->answer;
+    const char *aerosol_name = opt_aerosol->answer;
+
+    if (!atmo_name) {
+        atmo_name = opt_params->answer ? atmo_from_6s(file_atmo) : "us62";
+        if (!atmo_name)
+            G_fatal_error(_("Atmospheric model %d of the 6S file is not supported, "
+                            "use atmosphere="), file_atmo);
+    }
+    if (!aerosol_name) {
+        aerosol_name = opt_params->answer ? aerosol_from_6s(file_aero)
+                                          : "continental";
+        if (!aerosol_name)
+            G_fatal_error(_("Aerosol model %d of the 6S file is not supported, "
+                            "use aerosol="), file_aero);
+    }
+    int atmo_model    = atmo_str_to_int(atmo_name);
+    int aerosol_model = aerosol_str_to_int(aerosol_name);
 
     /* LUT AOD / H2O grids */
     float aod_grid[64], h2o_grid[64];
@@ -764,6 +819,33 @@ int main(int argc, char *argv[])
     if (mu_s < 0.01f) {
         G_warning(_("cos(SZA) < 0.01 (sun near/below horizon). Results may be unreliable."));
         mu_s = 0.01f;
+    }
+
+    /* ── Raster region: the input raster ─────────────────────────────────── */
+    struct Cell_head cellhd;
+    Rast_get_cellhd(opt_input->answer, "", &cellhd);
+    Rast_set_window(&cellhd);
+    int nrows = Rast_window_rows();
+    int ncols = Rast_window_cols();
+
+    /* ── Target elevation as surface pressure ────────────────────────────── */
+    if (opt_elevation->answer) {
+        FCELL *elev = read_raster_f(opt_elevation->answer, nrows, ncols);
+        double sum  = 0.0;
+        size_t cnt  = 0;
+
+        for (size_t p = 0; p < (size_t)nrows * ncols; p++)
+            if (!Rast_is_f_null_value(&elev[p])) { sum += elev[p]; cnt++; }
+        G_free(elev);
+        if (cnt == 0)
+            G_fatal_error(_("Elevation map <%s> has no data over the input map"),
+                          opt_elevation->answer);
+        target_elev_m = (float)(sum / cnt);
+        G_verbose_message(_("Mean target elevation: %.1f m"), target_elev_m);
+    }
+    if (surf_press <= 0.0f && target_elev_m != 0.0f) {
+        surf_press = retrieve_pressure_isa(target_elev_m);
+        G_verbose_message(_("Surface pressure: %.1f hPa"), surf_press);
     }
 
     /* ── Build LutConfig ─────────────────────────────────────────────────── */
@@ -809,14 +891,16 @@ int main(int argc, char *argv[])
         int    la_naod = 0,    la_nh2o = 0;
         LutArrays loaded_arr = {0};
 
-        if (access(lut_path, F_OK) == 0 &&
-            load_lut(lut_path, &la_aod, &la_naod, &la_h2o, &la_nh2o,
-                     &loaded_wl, &loaded_arr) == 0) {
+        if (access(lut_path, F_OK) == 0) {
+            if (load_lut(lut_path, &la_aod, &la_naod, &la_h2o, &la_nh2o,
+                         wavelength, &loaded_wl, &loaded_arr) != 0)
+                G_fatal_error(_("<%s> exists and is not a usable LUT file"),
+                              lut_path);
 
-            if (fabsf(loaded_wl - wavelength) > 0.005f)
-                G_warning(_("Wavelength %.4f µm not found in LUT "
-                            "(nearest: %.4f µm)."),
-                          wavelength, loaded_wl);
+            if (fabsf(loaded_wl - wavelength) > LUT_WL_TOL)
+                G_fatal_error(_("Wavelength %.4f µm is not in LUT file <%s> "
+                                "(nearest: %.4f µm)"),
+                              wavelength, lut_path, loaded_wl);
 
             /* replace working arrays with loaded ones */
             G_free(Ra); G_free(Td); G_free(Tu); G_free(sa);
@@ -850,20 +934,20 @@ int main(int argc, char *argv[])
     float sc_Ra = 0.0f, sc_Td = 0.0f, sc_Tu = 0.0f, sc_sa = 0.0f;
     float aod_val = 0.0f, h2o_val = 0.0f;
 
+    /* Scene AOD / H2O: also used per pixel where a map is not given */
+    if (opt_aod_val->answer)
+        aod_val = (float)atof(opt_aod_val->answer);
+    else if (file_aod >= 0.0f)
+        aod_val = file_aod;
+    else
+        aod_val = lut_aod[lut_n_aod / 2];
+
+    if (opt_h2o_val->answer)
+        h2o_val = (float)atof(opt_h2o_val->answer);
+    else
+        h2o_val = lut_h2o[lut_n_h2o / 2];
+
     if (!use_perpixel) {
-        /* Determine scene-average AOD / H2O */
-        if (opt_aod_val->answer)
-            aod_val = (float)atof(opt_aod_val->answer);
-        else if (file_aod >= 0.0f)
-            aod_val = file_aod;
-        else
-            aod_val = lut_aod[lut_n_aod / 2];
-
-        if (opt_h2o_val->answer)
-            h2o_val = (float)atof(opt_h2o_val->answer);
-        else
-            h2o_val = lut_h2o[lut_n_h2o / 2];
-
         /* Single bilinear slice at (aod_val, h2o_val) */
         float Rs[1], Tds[1], Tus[1], ss[1];
         atcorr_lut_slice(&cfg, &lut_arr, aod_val, h2o_val,
@@ -874,17 +958,6 @@ int main(int argc, char *argv[])
                     "(AOD=%.3f H₂O=%.3f)"),
                   sc_Ra, sc_Td, sc_Tu, sc_sa, aod_val, h2o_val);
     }
-
-    /* ── Raster region ───────────────────────────────────────────────────── */
-    /* Snap region to input raster */
-    struct Cell_head cellhd;
-    Rast_get_cellhd(opt_input->answer, "", &cellhd);
-    Rast_set_window(&cellhd);
-
-    struct Cell_head region;
-    G_get_window(&region);
-    int nrows = region.rows;
-    int ncols = region.cols;
 
     /* ── Determine chunk size ────────────────────────────────────────────── */
     /* n_maps: 1 input + up to 2 aux maps (aod_map, h2o_map) + 1 output */
@@ -1005,7 +1078,11 @@ int main(int argc, char *argv[])
             for (long p = 0; p < chunk_npix; p++) {
                 FCELL dn = chunk_in[p];
 
-                if (Rast_is_f_null_value(&dn)) {
+                long global_p = (long)row_done * ncols + p;
+
+                if (Rast_is_f_null_value(&dn) ||
+                    (aod_map_data && Rast_is_f_null_value(&aod_map_data[global_p])) ||
+                    (h2o_map_data && Rast_is_f_null_value(&h2o_map_data[global_p]))) {
                     Rast_set_f_null_value(&chunk_out[p], 1);
                     continue;
                 }
@@ -1013,7 +1090,6 @@ int main(int argc, char *argv[])
                 float toa = (float)M_PI * (float)dn * d2 / (E0 * mu_s + 1e-30f);
                 toa = toa < 0.0f ? 0.0f : (toa > 2.0f ? 2.0f : toa);
 
-                long  global_p = (long)row_done * ncols + p;
                 float pix_aod  = aod_map_data
                                  ? (float)aod_map_data[global_p] : aod_val;
                 float pix_h2o  = h2o_map_data
@@ -1040,7 +1116,7 @@ int main(int argc, char *argv[])
 #pragma omp simd
 #endif
                 for (int c = 0; c < ncols; c++)
-                    cell_row[c] = (CELL)roundf(fp[c]);
+                    cell_row[c] = (CELL)roundf(fp[c] * INT_SCALE);
                 /* Fix up nulls (rare; scalar) */
                 for (int c = 0; c < ncols; c++)
                     if (Rast_is_f_null_value(&fp[c]))
@@ -1073,7 +1149,7 @@ int main(int argc, char *argv[])
             wavelength, sza,
             use_perpixel ? "AOD" : "aod_val",
             use_perpixel ? "per-pixel" : opt_aod_val->answer ? opt_aod_val->answer : "mid-LUT",
-            opt_aerosol->answer, opt_atmo->answer);
+            aerosol_name, atmo_name);
         Rast_command_history(&hist);
         Rast_write_history(opt_output->answer, &hist);
     }
